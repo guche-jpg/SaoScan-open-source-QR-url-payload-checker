@@ -79,7 +79,9 @@ function buildEvent(
   const flags: string[] = [];
   let scheme = 'plain_text';
   let host: string | null = null;
-
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    flags.push('control_char_injection');
+  }
   try {
     const url = new URL(raw);
     scheme = url.protocol.replace(':', '').toLowerCase();
@@ -90,11 +92,17 @@ function buildEvent(
     if (opts.flagPlainHttp && scheme === 'http') {
       flags.push('plaintext_http');
     }
-    if (opts.flagPunycode && host && host.includes('xn--')) {
+        if (opts.flagPunycode && host && host.includes('xn--')) {
       flags.push('punycode_host');
     }
   } catch {
-    flags.push('unparsed_text');
+    const cleaned = raw.trim();
+    if (/^1[0-5]\d{16}$/.test(cleaned)) {
+      scheme = 'payment_token';
+      flags.push('wechat_pay_code');
+    } else {
+      flags.push('unparsed_text');
+    }
   }
   return {
     event_id: crypto.randomUUID(),
@@ -125,12 +133,16 @@ function formatQrData(ev: ScanEvent) {
 }
 
 function detectPiExposure(raw: string): string[] {
+  const cleaned = raw.trim();
   const hits: string[] = [];
-  if (/\b\d{17}[\dXx]\b/.test(raw)) hits.push('cn_id_pattern');
-  if (/(?<!\d)1[3-9]\d{9}(?!\d)/.test(raw)) hits.push('cn_mobile_pattern');
-  if (/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(raw)) hits.push('email_pattern');
-  if (/^https?:\/\/(wa\.me|api\.whatsapp\.com|u\.wechat\.com|weixin\.qq\.com)\//i.test(raw.trim())) {
+  if (/\b\d{17}[\dXx]\b/.test(cleaned)) hits.push('cn_id_pattern');
+  if (/(?<!\d)1[3-9]\d{9}(?!\d)/.test(cleaned)) hits.push('cn_mobile_pattern');
+  if (/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(cleaned)) hits.push('email_pattern');
+  if (/^https?:\/\/(wa\.me|api\.whatsapp\.com|u\.wechat\.com|weixin\.qq\.com)\//i.test(cleaned)) {
     hits.push('messaging_contact_link');
+  }
+  if (/^1[0-5]\d{16}$/.test(cleaned)) {
+    hits.push('payment_auth_token');
   }
   return hits;
 }

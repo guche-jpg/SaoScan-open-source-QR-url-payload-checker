@@ -212,7 +212,8 @@ export function sampleAlignedMatrix(
   grid: BinaryGrid,
   topLeft: FinderCenter,
   topRight: FinderCenter,
-  bottomLeft: FinderCenter
+  bottomLeft: FinderCenter,
+  forcedVersion?: number
 ): ModuleMatrix | null {
   const avgModule = (topLeft.moduleSize + topRight.moduleSize + bottomLeft.moduleSize) / 3;
   if (avgModule <= 0) return null;
@@ -221,7 +222,8 @@ export function sampleAlignedMatrix(
   const spanY = Math.hypot(bottomLeft.x - topLeft.x, bottomLeft.y - topLeft.y);
   const rawDim = Math.round((spanX + spanY) / (2 * avgModule)) + 7;
 
-  const version = Math.max(1, Math.min(40, Math.round((rawDim - 17) / 4)));
+  const version =
+    forcedVersion ?? Math.max(1, Math.min(40, Math.round((rawDim - 17) / 4)));
   const size = 17 + 4 * version;
   const span = size - 7;
 
@@ -356,6 +358,7 @@ const ALIGNMENT_CENTERS = new Map<number, number[]>([
   [5, Array.of(6, 30)],
   [6, Array.of(6, 34)],
   [7, Array.of(6, 22, 38)],
+  [8, Array.of(6, 24, 42)],
 ]);
 
 function isAlignmentModule(size: number, row: number, col: number): boolean {
@@ -639,33 +642,85 @@ class BitReader {
 }
 
 // Stage 5b: Parse Byte mode (0100) bitstream with strict bounds checks against Version 40-L max (2953 bytes).
+const ALPHANUMERIC_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+
 export function decodeByteMode(
   dataCodewords: Uint8Array,
   version: number
 ): { bytes: Uint8Array; text: string } | null {
   const reader = new BitReader(dataCodewords);
-  const mode = reader.readBits(4);
-  if (mode !== 0b0100) return null;
+  let mode = reader.readBits(4);
 
-  const countBits = version <= 9 ? 8 : 16;
-  const declaredLength = reader.readBits(countBits);
-  if (declaredLength === null || declaredLength <= 0 || declaredLength > 2953) {
-    return null;
+  if (mode === 0b0111) {
+    if (reader.readBits(8) === null) return null;
+    mode = reader.readBits(4);
   }
 
-  if (declaredLength * 8 > reader.remaining()) {
-    return null;
+  if (mode === 0b0100) {
+    const countBits = version <= 9 ? 8 : 16;
+    const declaredLength = reader.readBits(countBits);
+    if (declaredLength === null || declaredLength <= 0 || declaredLength > 2953) {
+      return null;
+    }
+    if (declaredLength * 8 > reader.remaining()) return null;
+
+    const out = new Uint8Array(declaredLength);
+    for (let i = 0; i < declaredLength; i++) {
+      const val = reader.readBits(8);
+      if (val === null) return null;
+      out[i] = val;
+    }
+    return {
+      bytes: out,
+      text: new TextDecoder('utf-8', { fatal: false }).decode(out),
+    };
   }
 
-  const out = new Uint8Array(declaredLength);
-  for (let i = 0; i < declaredLength; i++) {
-    const val = reader.readBits(8);
-    if (val === null) return null;
-    out.set(Uint8Array.of(val), i);
+  if (mode === 0b0001) {
+    const countBits = version <= 9 ? 10 : 12;
+    let remainingDigits = reader.readBits(countBits);
+    if (remainingDigits === null || remainingDigits <= 0) return null;
+
+    let digits = '';
+    while (remainingDigits >= 3) {
+      const triple = reader.readBits(10);
+      if (triple === null || triple > 999) return null;
+      digits += String(triple).padStart(3, '0');
+      remainingDigits -= 3;
+    }
+    if (remainingDigits === 2) {
+      const pair = reader.readBits(7);
+      if (pair === null || pair > 99) return null;
+      digits += String(pair).padStart(2, '0');
+    } else if (remainingDigits === 1) {
+      const single = reader.readBits(4);
+      if (single === null || single > 9) return null;
+      digits += String(single);
+    }
+    return { bytes: new TextEncoder().encode(digits), text: digits };
   }
 
-  const text = new TextDecoder('utf-8', { fatal: false }).decode(out);
-  return { bytes: out, text };
+  if (mode === 0b0010) {
+    const countBits = version <= 9 ? 9 : 11;
+    let remainingChars = reader.readBits(countBits);
+    if (remainingChars === null || remainingChars <= 0) return null;
+
+    let text = '';
+    while (remainingChars >= 2) {
+      const pair = reader.readBits(11);
+      if (pair === null || pair >= 45 * 45) return null;
+      text += ALPHANUMERIC_CHARS[Math.floor(pair / 45)] + ALPHANUMERIC_CHARS[pair % 45];
+      remainingChars -= 2;
+    }
+    if (remainingChars === 1) {
+      const single = reader.readBits(6);
+      if (single === null || single >= 45) return null;
+      text += ALPHANUMERIC_CHARS[single];
+    }
+    return { bytes: new TextEncoder().encode(text), text };
+  }
+
+  return null;
 }
 
 interface BlockLayout {
@@ -706,7 +761,10 @@ const VERSION_LAYOUT = new Map<string, BlockLayout>([
   ['7-M', { ecPerBlock: 18, g1Blocks: 4, g1Data: 31, g2Blocks: 0, g2Data: 0 }],
   ['7-Q', { ecPerBlock: 18, g1Blocks: 2, g1Data: 14, g2Blocks: 4, g2Data: 15 }],
   ['7-H', { ecPerBlock: 26, g1Blocks: 4, g1Data: 13, g2Blocks: 1, g2Data: 14 }],
-
+  ['8-L', { ecPerBlock: 24, g1Blocks: 2, g1Data: 97, g2Blocks: 0, g2Data: 0 }],
+  ['8-M', { ecPerBlock: 22, g1Blocks: 2, g1Data: 38, g2Blocks: 2, g2Data: 39 }],
+  ['8-Q', { ecPerBlock: 22, g1Blocks: 4, g1Data: 18, g2Blocks: 2, g2Data: 19 }],
+  ['8-H', { ecPerBlock: 26, g1Blocks: 4, g1Data: 14, g2Blocks: 2, g2Data: 15 }],
 ]);
 
 export let lastQrDiag = '';
@@ -891,7 +949,7 @@ export function scanVideoFrame(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement
 ): DecodedQrFrame | null {
-    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+  if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
     lastQrDiag = `video not ready (${video.videoWidth}x${video.videoHeight})`;
     return null;
   }
@@ -905,10 +963,8 @@ export function scanVideoFrame(
   }
 
   ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
   const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const grid = toBinaryGrid(imageData.data, canvas.width, canvas.height);
+  const grid = toBinaryGrid(imageData.data, canvas.width, canvas.height);
   const candidates = findHorizontalCandidates(grid);
   const centers = clusterFinders(grid, candidates);
   const ordered = orderThreeFinders(centers);
@@ -917,7 +973,7 @@ export function scanVideoFrame(
     return null;
   }
 
-    const matrix = sampleAlignedMatrix(
+  const matrix = sampleAlignedMatrix(
     grid,
     ordered.topLeft,
     ordered.topRight,
@@ -928,7 +984,28 @@ export function scanVideoFrame(
     return null;
   }
 
-  const decoded = decodeVersion1Matrix(matrix);
+    const candidatesToTry = [
+    matrix.version,
+    ...Array.of(1, 2, 3, 4, 5, 6, 7, 8).filter((v) => v !== matrix.version),
+  ];
+
+  let decoded: DecodedQrFrame | null = null;
+  for (const v of candidatesToTry) {
+    const testMatrix =
+      v === matrix.version
+        ? matrix
+        : sampleAlignedMatrix(
+            grid,
+            ordered.topLeft,
+            ordered.topRight,
+            ordered.bottomLeft,
+            v
+          );
+    if (!testMatrix) continue;
+    decoded = decodeVersion1Matrix(testMatrix);
+    if (decoded) break;
+  }
+
   if (!decoded) return null;
 
   lastQrDiag = `ok V${decoded.version}-${decoded.ecLevel} mask ${decoded.mask}`;
