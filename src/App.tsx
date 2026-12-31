@@ -17,11 +17,13 @@ interface ScanEvent {
 }
 interface ScanSettings {
   autoBake: boolean;
+  sqlCipherMode: boolean;
   blockNonHttp: boolean;
   flagPunycode: boolean;
   flagPlainHttp: boolean;
   showHex: boolean;
 }
+
 const NAV_GROUPS: { heading: string; items: { id: Page; label: string; address: string }[] }[] = [
   {
     heading: '常规',
@@ -114,23 +116,27 @@ function buildEvent(
     admin_decision: 'pending_review',
   };
 }
-function formatQrData(ev: ScanEvent) {
-  const bytes = Array.from(new TextEncoder().encode(ev.raw_payload));
-  const hex = bytes
-    .slice(0, 24)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join(' ');
-
-  return {
+function formatQrData(ev: ScanEvent, isEncrypted = false) {
+  const bytes = new TextEncoder().encode(ev.raw_payload);
+  const frame: Record<string, unknown> = {
     format: 'qr.data/v1',
     mode: 'byte_stub',
     byte_length: bytes.length,
     version: null,
     ec_level: null,
     mask: null,
-    hex_preview: bytes.length > 24 ? `${hex} ...` : hex,
   };
+
+  if (!isEncrypted) {
+    const hex = Array.from(bytes.slice(0, 24))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join(' ');
+    frame.hex_preview = bytes.length > 24 ? `${hex} ...` : hex;
+  }
+
+  return JSON.stringify(frame, null, 2);
 }
+
 
 function detectPiExposure(raw: string): string[] {
   const cleaned = raw.trim();
@@ -147,6 +153,30 @@ function detectPiExposure(raw: string): string[] {
   return hits;
 }
 
+function formatJsonbPreview(ev: ScanEvent, isEncrypted: boolean) {
+  if (!isEncrypted) {
+    return JSON.stringify(ev, null, 2);
+  }
+
+  return JSON.stringify(
+    {
+      event_id: '<redacted>',
+      observed_at: ev.observed_at,
+      mode: ev.mode,
+      storage_state: 'encrypted',
+      raw_payload: '<encrypted blob omitted in preview>',
+      parsed: {
+        scheme: ev.parsed.scheme,
+        host: ev.parsed.host ? '<redacted>' : null,
+        is_punycode: ev.parsed.is_punycode,
+      },
+      risk_flags: ev.risk_flags,
+      admin_decision: ev.admin_decision,
+    },
+    null,
+    2
+  );
+}
 function formatSqlitePreview(ev: ScanEvent, isEncrypted = false) {
   const storageState = isEncrypted ? 'encrypted' : 'decrypted';
   const piHits = isEncrypted ? [] : detectPiExposure(ev.raw_payload);
@@ -157,7 +187,7 @@ function formatSqlitePreview(ev: ScanEvent, isEncrypted = false) {
     'INSERT INTO scan_events (event_id, observed_at, storage_state, exposure_flag, payload, decision)',
     'VALUES (?, ?, ?, ?, jsonb(?), ?);',
     '',
-    `-- bind[0]: ${ev.event_id}`,
+    `-- bind[0]: ${isEncrypted ? '<event_id redacted>' : ev.event_id}`,
     `-- bind[1]: ${ev.observed_at}`,
     `-- bind[2]: ${storageState}`,
     `-- bind[3]: ${exposureFlag}${piHits.length > 0 ? ` (${piHits.join(', ')})` : ''}`,
@@ -244,6 +274,7 @@ export default function App() {
   }, [events]);
   const [settings, setSettings] = useState<ScanSettings>({
     autoBake: true,
+    sqlCipherMode: false,
     blockNonHttp: true,
     flagPunycode: true,
     flagPlainHttp: true,
@@ -303,6 +334,7 @@ export default function App() {
       }))
     : ([] as typeof events);
 
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   function captureFrame() {
@@ -354,10 +386,23 @@ export default function App() {
     );
   }
 
-  function pickTool(target: 'scan' | 'generate') {
+    function pickTool(target: 'scan' | 'generate') {
     setPage(target);
     setMenuOpen(false);
   }
+
+  const settingRows: { key: keyof ScanSettings; title: string; desc: string }[] = [
+    { key: 'autoBake', title: '自动解析 (Auto Bake)', desc: '捕获载荷后立即生成 jsonb / sql / qr.data' },
+    {
+      key: 'sqlCipherMode',
+      title: 'SQLCipher 加密预览模式',
+      desc: '关闭时以解密态显示紫色 sudo-admin@saoscan -# 终端提示符',
+    },
+    { key: 'blockNonHttp', title: '标记非 HTTP 协议', desc: '拦截 javascript: / data: / file: 等危险协议' },
+    { key: 'flagPunycode', title: '检测 Punycode 域名', desc: '标记含 xn-- 的仿冒国际化域名' },
+    { key: 'flagPlainHttp', title: '标记明文 HTTP', desc: '将未加密 http:// 归类为中危' },
+    { key: 'showHex', title: '输出 UTF-8 十六进制预览', desc: '在 3 · qr.data 中保留 hex_preview 字段' },
+  ];
 
   return (
     <div style={{ height: '100vh', background: '#000', color: '#f5f5f5', display: 'flex', flexDirection: 'column', overflow: 'hidden', fontFamily: 'system-ui, "PingFang SC", "Microsoft YaHei", sans-serif' }}>
@@ -771,20 +816,12 @@ export default function App() {
                   />
                                    <span>导出 Log.s ({visibleEvents.length})</span>
                 </button>
-            ) : page === 'settings' ? (
+                                    ) : page === 'settings' ? (
               <div style={{ ...cardStyle, display: 'grid', gap: 12, maxWidth: 560 }}>
                 <div style={{ fontSize: 13, fontWeight: 600 }}>本地分析选项</div>
-                {(
-                  [
-                    ['autoBake', '自动解析 (Auto Bake)', '捕获载荷后立即生成 jsonb / sql / qr.data'],
-                    ['blockNonHttp', '标记非 HTTP 协议', '拦截 javascript: / data: / file: 等危险协议'],
-                    ['flagPunycode', '检测 Punycode 域名', '标记含 xn-- 的仿冒国际化域名'],
-                    ['flagPlainHttp', '标记明文 HTTP', '将未加密 http:// 归类为中危'],
-                    ['showHex', '输出 UTF-8 十六进制预览', '在 3 · qr.data 中保留 hex_preview 字段'],
-                  ] as const
-                ).map(([key, title, desc]) => (
+                {settingRows.map((row) => (
                   <div
-                    key={key}
+                    key={row.key}
                     style={{
                       display: 'flex',
                       justifyContent: 'space-between',
@@ -795,14 +832,14 @@ export default function App() {
                     }}
                   >
                     <div>
-                      <div style={{ fontSize: 13, color: '#f4f4f5' }}>{title}</div>
-                      <div style={{ fontSize: 11, color: '#71717a', marginTop: 2 }}>{desc}</div>
+                      <div style={{ fontSize: 13, color: '#f4f4f5' }}>{row.title}</div>
+                      <div style={{ fontSize: 11, color: '#71717a', marginTop: 2 }}>{row.desc}</div>
                     </div>
                     <IOSSwitch
-                      checked={settings[key]}
-                      ariaLabel={title}
-                      disabled={!adminUnlocked}
-                      onCheckedChange={(next) => toggleSetting(key, next)}
+                      checked={Boolean(settings[row.key])}
+                      ariaLabel={row.title}
+                      disabled={row.key !== 'sqlCipherMode' && !adminUnlocked}
+                      onCheckedChange={(next) => toggleSetting(row.key, next)}
                     />
                   </div>
                 ))}
@@ -845,13 +882,16 @@ export default function App() {
                 清空
               </button>
             </div>
-
             <ShellBar
+  sqlCipherMode={settings.sqlCipherMode}
+  events={visibleEvents}
+  hosts={visibleEvents
+    .map((ev) => ev.parsed.host)
+    .filter((host): host is string => Boolean(host))}
               buttonStyle={btnStyle}
               isAdmin={adminUnlocked}
               onAdminUnlock={setAdminUnlocked}
             />
-
             <div style={{ flex: 1, overflowY: 'auto', minHeight: 0, fontSize: 11 }}>
               <div
                 style={{
@@ -892,7 +932,7 @@ export default function App() {
                   >
                     <div style={{ padding: 10, borderRight: '1px solid #1a1a1a' }}>
                       <pre style={{ margin: 0, color: '#d4d4d4', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                        {JSON.stringify(ev, null, 2)}
+                        {formatJsonbPreview(ev, settings.sqlCipherMode)}
                       </pre>
                       <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                         <button type="button" onClick={() => handleDecision(ev.event_id, 'approved')} style={btnStyle}>
@@ -906,13 +946,13 @@ export default function App() {
 
                     <div style={{ padding: 10, borderRight: '1px solid #1a1a1a' }}>
                       <pre style={{ margin: 0, color: '#93c5fd', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                        {formatSqlitePreview(ev)}
+                        {formatSqlitePreview(ev, settings.sqlCipherMode)}
                       </pre>
                     </div>
 
                     <div style={{ padding: 10 }}>
                       <pre style={{ margin: 0, color: '#86efac', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                        {JSON.stringify(formatQrData(ev), null, 2)}
+                        {formatQrData(ev, settings.sqlCipherMode)}
                       </pre>
                     </div>
                   </div>

@@ -1,15 +1,31 @@
-import { useState, type CSSProperties, type FormEvent } from 'react';
+﻿import { useState, type ChangeEvent, type CSSProperties, type FormEvent } from 'react';
 import { runYanmiCommand } from './yanmi';
+import {
+  parseGatewayLog,
+  runCharizhiAllHosts,
+  runCharizhiByEventId,
+  type ShellEvent,
+} from './charizhi';
 
 interface ShellBarProps {
+  sqlCipherMode: boolean;
+  events: ShellEvent[];
+  hosts: string[];
   buttonStyle: CSSProperties;
   isAdmin: boolean;
-  onAdminUnlock?: (unlocked: boolean) => void;
+  onAdminUnlock: (unlocked: boolean) => void;
 }
 
 const DEMO_ADMIN_PASS = 'BuDaoChangChengFeiHaoHan';
 
-export default function ShellBar({ buttonStyle, isAdmin, onAdminUnlock }: ShellBarProps) {
+export default function ShellBar({
+  sqlCipherMode,
+  events,
+  hosts,
+  buttonStyle,
+  isAdmin,
+  onAdminUnlock,
+}: ShellBarProps) {
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [note, setNote] = useState(
@@ -17,6 +33,9 @@ export default function ShellBar({ buttonStyle, isAdmin, onAdminUnlock }: ShellB
   );
   const [cmd, setCmd] = useState('');
   const [cmdOut, setCmdOut] = useState<string[]>([]);
+  const [activeTool, setActiveTool] = useState<'yanmi' | 'charizhi'>('yanmi');
+  const [accessedHosts, setAccessedHosts] = useState<Set<string>>(() => new Set());
+  const [gatewayLogLabel, setGatewayLogLabel] = useState('未加载网关日志');
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -24,6 +43,9 @@ export default function ShellBar({ buttonStyle, isAdmin, onAdminUnlock }: ShellB
       setPassword('');
       setCmd('');
       setCmdOut([]);
+      setActiveTool('yanmi');
+      setAccessedHosts(new Set());
+      setGatewayLogLabel('未加载网关日志');
       setNote('已切回 user@saoscan');
       onAdminUnlock?.(false);
       return;
@@ -35,6 +57,18 @@ export default function ShellBar({ buttonStyle, isAdmin, onAdminUnlock }: ShellB
     } else {
       setNote('口令不匹配');
     }
+  }
+
+  async function handleGatewayLogUpload(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const text = await file.text();
+    const parsed = parseGatewayLog(text);
+    setAccessedHosts(parsed);
+    setGatewayLogLabel(`${file.name} (${parsed.size} hosts)`);
+    setCmdOut([`loaded gateway log in memory: ${file.name} (${parsed.size} unique hosts)`]);
   }
 
   return (
@@ -62,6 +96,8 @@ export default function ShellBar({ buttonStyle, isAdmin, onAdminUnlock }: ShellB
           {!isAdmin && (
             <>
               <input
+                id="saoscan-admin-pass"
+                name="saoscan-admin-pass"
                 type={showPass ? 'text' : 'password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -124,21 +160,103 @@ export default function ShellBar({ buttonStyle, isAdmin, onAdminUnlock }: ShellB
             color: '#d4d4d8',
           }}
         >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span
+              style={{
+                fontFamily: 'ui-monospace, monospace',
+                fontSize: 11,
+                fontWeight: 600,
+                color: !sqlCipherMode ? '#7c3aed' : '#71717a',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {!sqlCipherMode ? 'sudo-admin@saoscan -#' : 'saoscan (encrypted) >'}
+            </span>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ color: '#71717a', whiteSpace: 'nowrap' }}>{gatewayLogLabel}</span>
+              <label
+                htmlFor="saoscan-gateway-log"
+                style={{
+                  ...buttonStyle,
+                  width: 'fit-content',
+                  padding: '2px 7px',
+                  whiteSpace: 'nowrap',
+                  cursor: 'pointer',
+                }}
+              >
+                导入 .jsonl/.log
+              </label>
+              <input
+                id="saoscan-gateway-log"
+                name="saoscan-gateway-log"
+                type="file"
+                accept=".jsonl,.log,.txt"
+                onChange={handleGatewayLogUpload}
+                style={{ display: 'none' }}
+              />
+            </div>
+          </div>
+
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              setCmdOut(runYanmiCommand(cmd, isAdmin).lines);
+              const cleanedCmd = cmd.trim().replace(/^打字\s*/, '');
+              const idMatch = cleanedCmd.match(/^sudo\s+run\s+charizhi(?:\s+(\S+))?$/i);
+
+              if (idMatch) {
+                if (sqlCipherMode) {
+                  setCmdOut([
+                    'locked: disable sqlCipherMode to run charizhi in decrypted sudo-admin mode',
+                  ]);
+                } else {
+                  setActiveTool('charizhi');
+                  setCmdOut(
+                    idMatch[1] ? await runCharizhiByEventId(idMatch[1], events, accessedHosts) : await runCharizhiAllHosts(hosts, accessedHosts)
+                  );
+                }
+                setCmd('');
+                return;
+              }
+
+              if (/^(charizhi|查日志)$/i.test(cleanedCmd)) {
+                if (sqlCipherMode) {
+                  setCmdOut([
+                    'locked: disable sqlCipherMode to run charizhi in decrypted sudo-admin mode',
+                  ]);
+                } else {
+                  setActiveTool('charizhi');
+                  setCmdOut(await runCharizhiAllHosts(hosts, accessedHosts));
+                }
+                setCmd('');
+                return;
+              }
+
+              if (/^sudo\s+run\s+yanmi\b/i.test(cleanedCmd)) {
+                setActiveTool('yanmi');
+              }
+
+              setCmdOut(runYanmiCommand(cleanedCmd, isAdmin).lines);
               setCmd('');
             }}
             style={{ display: 'flex', alignItems: 'center', gap: 6 }}
           >
-            <span style={{ color: '#4ade80' }}>yanmi&gt;</span>
-                        <input
+            <span style={{ color: '#4ade80' }}>{activeTool}&gt;</span>
+            <input
+              id="saoscan-yanmi-cmd"
+              name="saoscan-yanmi-cmd"
               type="text"
               value={cmd}
               onChange={(e) => setCmd(e.target.value)}
-              placeholder="打字 sudo run yanmi <candidate>"
-              aria-label="打字 sudo run yanmi command"
+              placeholder="打字"
+              aria-label={`打字 sudo run ${activeTool} command`}
               spellCheck={false}
               autoCorrect="off"
               autoCapitalize="none"
@@ -173,3 +291,5 @@ export default function ShellBar({ buttonStyle, isAdmin, onAdminUnlock }: ShellB
     </>
   );
 }
+
+
